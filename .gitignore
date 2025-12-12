@@ -1,0 +1,31 @@
+# --- Local virtual environment ---
+ant-env/
+ant-env/**
+
+# --- TensorBoard logs/output ---
+ant_td3_tensorboard/
+ant_td3_tensorboard/**
+
+# --- Common Python junk (recommended) ---
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.dll
+*.dylib
+
+# --- Python packaging / build artifacts ---
+build/
+dist/
+*.egg-info/
+
+# --- Jupyter / notebooks ---
+.ipynb_checkpoints/
+
+# --- IDE/editor settings ---
+.vscode/
+.idea/
+
+# --- OS files ---
+.DS_Store
+Thumbs.db
