@@ -6,7 +6,7 @@ import random
 import time
 from collections import deque
 from typing import Tuple
-
+import time
 import gymnasium as gym
 import numpy as np
 import torch
@@ -17,8 +17,8 @@ from torch.utils.tensorboard import SummaryWriter  # Keep your import (fixed cas
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.common.utils import set_random_seed
 
-#device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-device = torch.device("cpu")
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+#device = torch.device("cpu")
 
 def make_env(rank: int, seed: int = 0):
     def _init():
@@ -30,7 +30,7 @@ def make_env(rank: int, seed: int = 0):
     return _init
 
 class OUNoise:
-    def __init__(self, action_dim, mu=0.0, theta=0.15, sigma=0.1):
+    def __init__(self, action_dim, mu=0.0, theta=0.15, sigma=0.15):
         self.action_dim = action_dim
         self.mu = mu
         self.theta = theta
@@ -129,9 +129,10 @@ class Critic(nn.Module):
         return q1, q2
 
 class TD3Agent():
-    def __init__(self, state_dim, action_dim, max_action, args):
+    def __init__(self, state_dim, action_dim, max_action, args, envs):
         self.gamma = args.gamma
         self.tau = args.tau
+        self.update_step = 0
 
         self.policy_noise = args.policy_noise
         self.policy_clip = args.policy_clip
@@ -140,10 +141,7 @@ class TD3Agent():
         self.exploration_std = self.exploration_std_init
         self.min_std = 1e-4
         self.decay = args.exploration_decay
-        self.ou_noise = OUNoise(action_dim, mu=0.0,
-                theta=0.15,
-                sigma=self.exploration_std_init)
-        self.ou_noise.reset()
+        self.ou_noises = [OUNoise(action_dim, mu=0.0, theta=0.15, sigma=self.exploration_std_init) for _ in range(envs)]  # Assume args has n_envs=16
 
         self.policy_delay = args.policy_delay
         self.batch = args.batch_size
@@ -176,7 +174,7 @@ class TD3Agent():
 
         self.replay_buffer.push(state, action, reward, next_state, done)
 
-        if len(self.replay_buffer) > args.batch_size:
+        if len(self.replay_buffer) > self.batch_size:
             self.learn(total_steps, writer)
             
             
@@ -212,7 +210,9 @@ class TD3Agent():
         self.critic_optimizer.step()
 
         actor_loss = None  # Define here so we can log even if not updating actor
-        if total_steps % self.policy_delay == 0:
+        self.update_step += 1
+
+        if self.update_step % self.policy_delay == 0:
             actor_actions = self.actor(state)
             actor_q1, _ = self.critic(state, actor_actions)
             actor_loss = -actor_q1.mean()
@@ -231,33 +231,6 @@ class TD3Agent():
         writer.add_scalar("train/critic_loss", critic_loss.item(), total_steps)
         if actor_loss is not None:
             writer.add_scalar("train/actor_loss", actor_loss.item(), total_steps)
-
-
-
-    def act(self, state, env, total_steps):
-
-        # 1) random warmup
-        if total_steps < self.warmup_steps:
-            action = env.action_space.sample()
-            action = action.astype(np.float32)
-            return np.clip(action, -self.max_action, self.max_action)
-        
-        # 2) actor + exploration noise
-        state_tensor = torch.from_numpy(state).float().to(device)
-        self.actor.eval()
-        with torch.no_grad():
-            action = self.actor(state_tensor).cpu().data.numpy()
-
-        self.actor.train()
-
-        if total_steps < self.noise_steps:
-
-            ou_step = self.ou_noise.sample()
-            action = action + ou_step
-
-        action = action.squeeze(0).astype(np.float32)
-
-        return np.clip(action, -self.max_action, self.max_action)
     
 
 def train(args):
@@ -269,13 +242,14 @@ def train(args):
     action_dim = vec_env.action_space.shape[0]
     max_action = float(vec_env.action_space.high[0])
 
-    agent = TD3Agent(state_dim, action_dim, max_action, args)
-    writer = SummaryWriter(log_dir="./ant_logs/td3_scratch_vec_5")
+    agent = TD3Agent(state_dim, action_dim, max_action, args, N_ENVS)
+    writer = SummaryWriter(log_dir="./ant_logs/td3_scratch_vec_7")
 
     episode_rewards = [0.0] * N_ENVS
     episode_lengths = [0] * N_ENVS
     ep_rewards_deque = deque(maxlen=100)
     ep_lengths_deque = deque(maxlen=100)
+    t0 = time.perf_counter()
 
     total_steps = 0
     states = vec_env.reset()        # shape: (N_ENVS, state_dim)
@@ -294,13 +268,16 @@ def train(args):
             agent.actor.train()
 
             if total_steps < args.noise_steps:
-                noise = agent.ou_noise.sample()               # one noise vector
-                noise = np.stack([noise] * N_ENVS)            # broadcast to all envs
+                noise = np.array([ou.sample() for ou in agent.ou_noises])
                 actions = actions + noise
 
         actions = np.clip(actions, -agent.max_action, agent.max_action)
 
         next_states, rewards, dones, infos = vec_env.step(actions)
+
+        elapsed = time.perf_counter() - t0
+        transitions_per_sec = total_steps / elapsed
+        writer.add_scalar("perf/transitions_per_sec", transitions_per_sec, total_steps)
 
         # Store transition for each env individually
         for i in range(N_ENVS):
@@ -324,14 +301,12 @@ def train(args):
 
                 print(f"Step {total_steps//N_ENVS:,}M | Env {i} finished | Ep reward: {episode_rewards[i]:.1f}")
 
-                # Reset OU noise on episode end (per-env is overkill, so we just reset global)
-                agent.ou_noise.reset()
-
                 episode_rewards[i] = 0.0
                 episode_lengths[i] = 0
+                agent.ou_noises[i].reset()
 
         # === LEARNING ===
-        if len(agent.replay_buffer) > args.batch_size * 10:   # a bit of warmup for buffer
+        if total_steps >= args.warmup_steps and len(agent.replay_buffer) > args.batch_size * 10:   # a bit of warmup for buffer
             for _ in range(N_ENVS // 2):          # roughly keep same update:data ratio as single-env
                 agent.learn(total_steps, writer)
 
@@ -341,7 +316,15 @@ def train(args):
         if total_steps % (1000 * N_ENVS) == 0:
             agent.exploration_std = max(agent.min_std,
                                         agent.exploration_std * agent.decay)
-            agent.ou_noise.sigma = agent.exploration_std
+            
+            for ou in agent.ou_noises: ou.sigma = agent.exploration_std
+
+    # Save models
+    torch.save(agent.actor.state_dict(), "td3_actor.pth")
+    torch.save(agent.critic.state_dict(), "td3_critic.pth")
+    torch.save(agent.actor_target.state_dict(), "td3_actor_target.pth")
+    torch.save(agent.critic_target.state_dict(), "td3_critic_target.pth")
+    print("Models saved!")
 
     writer.close()
     vec_env.close()
@@ -351,7 +334,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--max-steps", type=int, default=5_000_000)
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--buffer-size", type=int, default=1_000_000)
     parser.add_argument("--policy-delay", type=int, default=2)
     parser.add_argument("--gamma", type=float, default=0.99)
@@ -360,7 +343,7 @@ if __name__ == "__main__":
     parser.add_argument("--policy-clip", type=float, default=0.5)
     parser.add_argument("--exploration-std", type=float, default=0.1)
     parser.add_argument("--exploration-decay", type=float, default=0.998)
-    parser.add_argument("--warmup-steps", type=int, default=25_000)
+    parser.add_argument("--warmup-steps", type=int, default=50_000)
     parser.add_argument("--noise-steps", type=int, default=3_000_000)
 
 
